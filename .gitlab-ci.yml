@@ -1,7 +1,7 @@
 # Mirror job of qe/git-sha-verify-filtered. The checkout script comes from the filtered repository itself,
 # so newly fetched upstream code never verifies itself. Pushes are fast-forward only, never forced.
 mirror:
-  image: registry.opensuse.org/devel/opensuse/qa/git-sha-verify/containers/opensuse/git-sha-verify@sha256:4fc7e10f8e823c6fd81a888622fe0623098038319b08104325f70f0a38f7cb87
+  image: registry.opensuse.org/devel/opensuse/qa/git-sha-verify/containers/opensuse/git-sha-verify:latest
   rules:
     - if: '$CI_PUSH_TOKEN && ($CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web")'
   variables:
