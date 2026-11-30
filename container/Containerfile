@@ -18,7 +18,9 @@ LABEL org.opencontainers.image.created="%BUILDTIME%"
 
 # The checkout script is not baked in: the mirror job runs the copy from the filtered repository,
 # so the image never decides what is trusted.
+# gitlab.suse.de is signed by the SUSE internal CA, which the key lookup has to trust.
 # hadolint ignore=DL3037
 RUN zypper --non-interactive install --no-recommends \
-        git-core gpg2 openssh-clients python3-GitPython python3-requests python3-python-gnupg \
+        ca-certificates-suse git-core gpg2 openssh-clients python3-GitPython python3-requests python3-python-gnupg \
+    && update-ca-certificates \
     && zypper clean --all
