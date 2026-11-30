@@ -37,7 +37,14 @@ Signatures can be checked via `git log --show-signature`.
 zypper install git-core gpg2 openssh-clients python3-GitPython python3-requests python3-python-gnupg
 ```
 
-The same packages are installed by `container/Containerfile`.
+Fetching committer keys from `gitlab.suse.de` needs a certificate chain from the SUSE internal CA, which Tumbleweed does not carry. On a Tumbleweed host, add the build service project and install the package:
+
+```
+zypper addrepo https://download.opensuse.org/repositories/SUSE:/CA/openSUSE_Tumbleweed/SUSE:CA.repo
+zypper install ca-certificates-suse
+```
+
+`container/Containerfile` installs the packages above plus `ca-certificates-suse`; OBS resolves that package through `SUSE:CA/openSUSE_Tumbleweed`, which the image project maps into its `containers` repository.
 
 Options:
 * `PRIVATE_TOKEN`: GitLab token with `read_api` scope, required to fetch user keys from GitLab unless `-n` is given.
