@@ -30,7 +30,7 @@ pull_request_rules:
       # A commit pushed on top of the bot's own is a code change, not a bump
       - "#commits=1"
       # A bump only writes these paths; anything else needs review
-      - -files~=^(?!(uv\.lock|pyproject\.toml|\.github/workflows/[^/]+\.ya?ml)$).+
+      - -files~=^(?!(?:uv\.lock|pyproject\.toml|\.github/workflows/[^/]+\.ya?ml)$).+
     actions: &squash
       merge:
         method: squash
