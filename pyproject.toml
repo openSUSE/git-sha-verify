@@ -29,7 +29,7 @@ dev = [
     "radon==6.0.1",
     "ruff==0.17.6",
     "vulture==2.16",
-    "ty==0.0.108",
+    "ty==0.0.114",
 ]
 
 [tool.coverage.run]
