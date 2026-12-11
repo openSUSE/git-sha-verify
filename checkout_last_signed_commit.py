@@ -292,7 +292,7 @@ class Main:
         if "ssh" in self.args.key_types and not (self.args.persist_ssh_keystore or self.args.no_key_sync):
             self.git_repo.clear_allowed_signers_file()
         if not self.args.no_key_sync and not os.environ.get("PRIVATE_TOKEN"):
-            fatal_error("GitLab tokan must be set via PRIVATE_TOKEN env var unless running with -n")
+            logger.warning("PRIVATE_TOKEN is not set, querying the GitLab API without authentication")
         self.gitlab_users = GitLabUsers(private_token=os.environ.get("PRIVATE_TOKEN"))
         self.gpg = GPG()
 
