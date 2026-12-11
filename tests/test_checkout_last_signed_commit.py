@@ -357,15 +357,21 @@ def test_parse_args_invalid() -> None:
         checkout_last_signed_commit.parse_args(["-t", "target_dir", "-k", "invalid_type"])
 
 
-def test_main_verbose_and_token_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_main_warns_when_token_missing(
+    mock_main_deps: tuple[MagicMock, MagicMock, MagicMock], monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("PRIVATE_TOKEN", raising=False)
+    mock_repo, _, _ = mock_main_deps
+    mock_repo.fetch.return_value = False
+    mock_repo.repo.head.is_valid.return_value = True
+
     with (
-        patch("checkout_last_signed_commit.GitRepo"),
         patch("checkout_last_signed_commit.logger.setLevel") as mock_set_level,
-        pytest.raises(SystemExit) as exc,
+        patch("checkout_last_signed_commit.logger.warning") as mock_warning,
     ):
         checkout_last_signed_commit.Main(["-t", "dir", "-v"]).run()
-    assert exc.value.code == 1
+
+    mock_warning.assert_called_once_with("PRIVATE_TOKEN is not set, querying the GitLab API without authentication")
     mock_set_level.assert_called_with(checkout_last_signed_commit.logging.DEBUG)
 
 

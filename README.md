@@ -47,7 +47,7 @@ zypper install ca-certificates-suse
 `container/Containerfile` installs the packages above plus `ca-certificates-suse`; OBS resolves that package through `SUSE:CA/openSUSE_Tumbleweed`, which the image project maps into its `containers` repository.
 
 Options:
-* `PRIVATE_TOKEN`: GitLab token with `read_api` scope, required to fetch user keys from GitLab unless `-n` is given.
+* `PRIVATE_TOKEN`: GitLab token with `read_api` scope for the user-key lookup; without it the lookup runs anonymously, which is enough for public projects on `gitlab.suse.de`. `-n` skips the lookup entirely.
 * `-k/--key-types {ssh,gpg}`: signature types to accept, repeatable. Defaults to `ssh`.
 * `-n/--no-key-sync`: skip syncing keys from GitLab, implies `-p`, conflicts with `-c`.
 
