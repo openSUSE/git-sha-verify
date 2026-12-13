@@ -142,6 +142,18 @@ def test_gitlab_users_search_user_ids(
     assert checkout_last_signed_commit.GitLabUsers()._search_user_ids("term") == expected  # ruff: ignore[private-member-access]
 
 
+@patch("checkout_last_signed_commit.GitLabUsers._api_request")
+def test_gitlab_users_ids_from_response_rejects_unexpected_body(mock_api: MagicMock) -> None:
+    mock_api.return_value.json.return_value = {"message": "403 Forbidden"}
+    assert checkout_last_signed_commit.GitLabUsers()._search_user_ids("term") == set()  # ruff: ignore[private-member-access]
+
+
+@patch("checkout_last_signed_commit.GitLabUsers._api_request")
+def test_gitlab_users_search_user_ids_skips_empty_term(mock_api: MagicMock) -> None:
+    assert checkout_last_signed_commit.GitLabUsers()._search_user_ids("") == set()  # ruff: ignore[private-member-access]
+    mock_api.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("email", "side_effects", "expected_ids", "expected_calls"),
     [
@@ -160,8 +172,77 @@ def test_gitlab_users_get_user_ids(
     expected_calls: list[str],
 ) -> None:
     mock_search.side_effect = side_effects
-    assert checkout_last_signed_commit.GitLabUsers().get_user_ids(email) == expected_ids
+    assert checkout_last_signed_commit.GitLabUsers("token").get_user_ids(email) == expected_ids
     assert mock_search.call_args_list == [call(c) for c in expected_calls]
+
+
+@pytest.mark.parametrize(
+    ("email", "lookup", "expected_ids", "expected_usernames"),
+    [
+        ("alice@suse.com", {"alice": [{"id": 1}]}, {1}, ["alice"]),
+        ("jdoe@suse.de", {"jdoe": [{"id": None}, {}, {"id": 3}]}, {3}, ["jdoe"]),
+        ("john.doe@suse.com", {}, set(), ["john.doe", "johndoe"]),
+        (
+            "jane.q.doe@suse.com",
+            {"janeqdoe": [{"id": 4}]},
+            {4},
+            ["jane.q.doe", "janeqdoe"],
+        ),
+        ("noreply@users.noreply.github.com", {}, set(), ["noreply"]),
+        ("jane+git@suse.com", {}, set(), ["jane%2Bgit", "janegit"]),
+        (".@suse.com", {}, set(), ["."]),
+    ],
+)
+@patch("checkout_last_signed_commit.GitLabUsers._api_request")
+def test_gitlab_users_get_user_ids_without_token(
+    mock_api: MagicMock,
+    email: str,
+    lookup: dict[str, list[dict[str, int | None]]],
+    expected_ids: set[int],
+    expected_usernames: list[str],
+) -> None:
+    def respond(suffix: str) -> MagicMock:
+        response = MagicMock()
+        response.json.return_value = lookup.get(suffix.removeprefix("?username="), [])
+        return response
+
+    mock_api.side_effect = respond
+    assert checkout_last_signed_commit.GitLabUsers().get_user_ids(email) == expected_ids
+    assert [c.args[0] for c in mock_api.call_args_list] == [f"?username={name}" for name in expected_usernames]
+
+
+@patch("checkout_last_signed_commit.GitLabUsers._api_request")
+def test_gitlab_users_get_user_ids_without_token_continues_after_request_failure(mock_api: MagicMock) -> None:
+    response = MagicMock()
+    response.json.return_value = [{"id": 7}]
+    mock_api.side_effect = [RequestException("Timeout"), response]
+    assert checkout_last_signed_commit.GitLabUsers().get_user_ids("john.doe@suse.com") == {7}
+
+
+@pytest.mark.parametrize("status_code", [401, 403])
+def test_api_request_requires_token_after_refused_anonymous_request(status_code: int) -> None:
+    response = MagicMock(status_code=status_code)
+    with (
+        patch("checkout_last_signed_commit.requests.get", return_value=response),
+        patch("checkout_last_signed_commit.logger.error") as mock_error,
+        pytest.raises(SystemExit) as exc,
+    ):
+        checkout_last_signed_commit.GitLabUsers()._api_request("?search=alice")  # ruff: ignore[private-member-access]
+    assert exc.value.code == 1
+    mock_error.assert_called_once_with(
+        f"GitLab API refused the anonymous request '?search=alice' with {status_code}: "
+        "set PRIVATE_TOKEN to a token with read_api scope, or run with -n to skip the key sync"
+    )
+
+
+def test_api_request_passes_refused_token_request_on() -> None:
+    response = MagicMock(status_code=403)
+    response.raise_for_status.side_effect = RequestException("403")
+    with (
+        patch("checkout_last_signed_commit.requests.get", return_value=response),
+        pytest.raises(RequestException),
+    ):
+        checkout_last_signed_commit.GitLabUsers("token")._api_request("?search=alice")  # ruff: ignore[private-member-access]
 
 
 @pytest.mark.parametrize("url", ["https://example.com/repo.git", None])
@@ -357,15 +438,35 @@ def test_parse_args_invalid() -> None:
         checkout_last_signed_commit.parse_args(["-t", "target_dir", "-k", "invalid_type"])
 
 
-def test_main_verbose_and_token_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(("argv", "expected_warning"), [(["-t", "dir"], True), (["-t", "dir", "-n"], False)])
+def test_main_warns_only_when_key_sync_lacks_a_token(
+    mock_main_deps: tuple[MagicMock, MagicMock, MagicMock],
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+    *,
+    expected_warning: bool,
+) -> None:
     monkeypatch.delenv("PRIVATE_TOKEN", raising=False)
-    with (
-        patch("checkout_last_signed_commit.GitRepo"),
-        patch("checkout_last_signed_commit.logger.setLevel") as mock_set_level,
-        pytest.raises(SystemExit) as exc,
-    ):
+    mock_repo, _, _ = mock_main_deps
+    mock_repo.fetch.return_value = False
+    mock_repo.repo.head.is_valid.return_value = True
+
+    with patch("checkout_last_signed_commit.logger.warning") as mock_warning:
+        checkout_last_signed_commit.Main(argv).run()
+
+    assert mock_warning.called is expected_warning
+    if expected_warning:
+        mock_warning.assert_called_once_with("PRIVATE_TOKEN is not set, querying the GitLab API without authentication")
+
+
+def test_main_verbose_sets_debug_level(mock_main_deps: tuple[MagicMock, MagicMock, MagicMock]) -> None:
+    mock_repo, _, _ = mock_main_deps
+    mock_repo.fetch.return_value = False
+    mock_repo.repo.head.is_valid.return_value = True
+
+    with patch("checkout_last_signed_commit.logger.setLevel") as mock_set_level:
         checkout_last_signed_commit.Main(["-t", "dir", "-v"]).run()
-    assert exc.value.code == 1
+
     mock_set_level.assert_called_with(checkout_last_signed_commit.logging.DEBUG)
 
 
@@ -415,6 +516,21 @@ def test_main_fetch_or_import_failures(
         checkout_last_signed_commit.Main(argv).run()
     assert exc.value.code == 1
     mock_repo.checkout_latest_signed_commit.assert_not_called()
+
+
+def test_main_fails_visibly_when_no_user_matches_a_committer(
+    mock_main_deps: tuple[MagicMock, MagicMock, MagicMock],
+) -> None:
+    mock_repo, mock_users, _ = mock_main_deps
+    mock_repo.fetch.side_effect = [True, False]
+    mock_repo.get_committer_email_addrs.return_value = {"noreply@github.com"}
+    mock_users.get_user_ids.return_value = set()
+
+    with patch("checkout_last_signed_commit.logger.error") as mock_error, pytest.raises(SystemExit):
+        checkout_last_signed_commit.Main(["-t", "dir", "-k", "ssh"]).run()
+    mock_error.assert_called_once_with(
+        "No GitLab user matched the committer addresses in the last 2 commits: noreply@github.com"
+    )
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 # Copyright SUSE LLC
-# ruff: file-ignore[line-too-long]
 
 """check_last_signed_commit checks out a verified git commit to be used mainly in CI pipelines.
 
@@ -22,6 +21,7 @@ import re
 import sys
 from pathlib import Path
 from typing import NoReturn
+from urllib.parse import quote
 
 import git
 import gnupg
@@ -77,8 +77,14 @@ class GitLabUsers:
             return []
 
     def get_user_ids(self, email: str) -> set[int]:
-        """Return a set of user IDs matching a given email or at least parts of the name."""
+        """Return a set of user IDs matching a given email or at least parts of the name.
+
+        Without a token only exact usernames derived from the address are tried, see
+        _get_user_ids_by_username.
+        """
         logger.debug("Looking up user ID by email: %s", email)
+        if not self.private_token:
+            return self._get_user_ids_by_username(email)
         user_ids = self._search_user_ids(email)
         if not user_ids:
             # For emails like john.doe@suse.com try to get the first name here
@@ -92,18 +98,53 @@ class GitLabUsers:
             logger.debug("user IDs by derived name %s: %s", last_name, user_ids)
         return user_ids
 
+    def _get_user_ids_by_username(self, email: str) -> set[int]:
+        """Resolve user IDs of an email address through exact username lookups.
+
+        Without a token the default instance gitlab.suse.de refuses the search filter with
+        403 but answers the username filter, so only the address itself is tried, as
+        `jane.q.doe@suse.com` -> `jane.q.doe` then `janeqdoe`; the first exact match wins.
+        """
+        local_part = email.split("@", maxsplit=1)[0]
+        usernames = (local_part, re.sub(r"[._+-]", "", local_part))
+        for username in filter(None, dict.fromkeys(usernames)):
+            try:
+                res = self._api_request(f"?username={quote(username, safe='')}")
+            except requests.exceptions.RequestException:
+                logger.exception("Failed looking up GitLab username=%s", username)
+                continue
+            if user_ids := self._ids_from_response(res):
+                logger.debug("user IDs by username %s: %s", username, user_ids)
+                return user_ids
+        return set()
+
     def _search_user_ids(self, term: str) -> set[int]:
         """Search GitLab users by name, username, or public email and return a set of user IDs."""
+        if not term:
+            return set()
         try:
-            res = self._api_request(f"?search={term}")
-            return {entry.get("id") for entry in res.json() if entry.get("id")}
+            res = self._api_request(f"?search={quote(term, safe='')}")
+            return self._ids_from_response(res)
         except requests.exceptions.RequestException:
             logger.exception("Failed searching GitLab users for term=%s", term)
             return set()
 
+    def _ids_from_response(self, res: requests.Response) -> set[int]:
+        """Return the non-empty user IDs of a users API response."""
+        users = res.json()
+        if not isinstance(users, list):
+            logger.error("Unexpected GitLab users API response: %s", users)
+            return set()
+        return {entry.get("id") for entry in users if entry.get("id")}
+
     def _api_request(self, url_suffix: str, timeout: int = 10) -> requests.Response:
         headers = {"PRIVATE-TOKEN": self.private_token} if self.private_token else None
         res = requests.get(url=f"{self.user_api_url}{url_suffix}", timeout=timeout, headers=headers)
+        if res.status_code in {401, 403} and not self.private_token:
+            fatal_error(
+                f"GitLab API refused the anonymous request {url_suffix!r} with {res.status_code}: "
+                "set PRIVATE_TOKEN to a token with read_api scope, or run with -n to skip the key sync"
+            )
         res.raise_for_status()
         return res
 
@@ -270,7 +311,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "-n",
         "--no-key-sync",
         action="store_true",
-        help="Don't sync GPG or SSH keys from GitLab. Implies -p and conflicts with -c. Waves the need to supply GitLab token via PRIVATE_TOKEN env var.",
+        help="Don't sync GPG or SSH keys from GitLab. Implies -p and conflicts with -c.",
     )
     parser.add_argument(
         "-v",
@@ -291,9 +332,10 @@ class Main:
         self.git_repo = GitRepo(self.args.target_dir, self.args.url, self.args.branch)
         if "ssh" in self.args.key_types and not (self.args.persist_ssh_keystore or self.args.no_key_sync):
             self.git_repo.clear_allowed_signers_file()
-        if not self.args.no_key_sync and not os.environ.get("PRIVATE_TOKEN"):
-            fatal_error("GitLab tokan must be set via PRIVATE_TOKEN env var unless running with -n")
-        self.gitlab_users = GitLabUsers(private_token=os.environ.get("PRIVATE_TOKEN"))
+        private_token = os.environ.get("PRIVATE_TOKEN")
+        if not self.args.no_key_sync and not private_token:
+            logger.warning("PRIVATE_TOKEN is not set, querying the GitLab API without authentication")
+        self.gitlab_users = GitLabUsers(private_token=private_token)
         self.gpg = GPG()
 
         if "gpg" in self.args.key_types and self.args.clean_gpg_keystore:
@@ -316,9 +358,12 @@ class Main:
 
     def run(self) -> None:
         git_fetch_depth = INITIAL_GIT_FETCH_DEPTH
+        fetched_depth = git_fetch_depth
         while git_fetch_depth < GIT_FETCH_DEPTH_LIMIT:
             # Fetch commits
             commits_fetched = self.git_repo.fetch(git_fetch_depth)
+            if commits_fetched:
+                fetched_depth = git_fetch_depth
             if not commits_fetched:
                 # Only exit in first iteration if there is a valid checkout
                 if git_fetch_depth == INITIAL_GIT_FETCH_DEPTH and self.git_repo.repo.head.is_valid():
@@ -348,7 +393,15 @@ class Main:
 
             # Let's try again with more commits
             git_fetch_depth = min(git_fetch_depth * 2, GIT_FETCH_DEPTH_LIMIT)
-        fatal_error(f"Cannot find a signed commit in last {git_fetch_depth} commits")
+        self._fatal_nothing_found(fetched_depth)
+
+    def _fatal_nothing_found(self, fetched_depth: int) -> NoReturn:
+        if not self.args.no_key_sync and not self.processed_user_ids:
+            fatal_error(
+                f"No GitLab user matched the committer addresses in the last {fetched_depth} commits: "
+                f"{', '.join(sorted(self.processed_email_addrs)) or 'none found'}"
+            )
+        fatal_error(f"Cannot find a signed commit in last {fetched_depth} commits")
 
 
 if __name__ == "__main__":
