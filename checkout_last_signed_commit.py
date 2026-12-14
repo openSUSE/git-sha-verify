@@ -20,7 +20,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 from urllib.parse import quote
 
 import git
@@ -56,6 +56,9 @@ class GPG(gnupg.GPG):
 class GitLabUsers:
     """Fetch user_ids and a user's GPG/SSH public keys from GitLab.
 
+    A failed API query is collected in `lookup_failures` under its cause, so a lookup which never
+    completed is not reported as a committer address that has no account.
+
     Parameters
     ----------
         user_api_url:  URL to API endpoint for fetching user information.
@@ -66,15 +69,18 @@ class GitLabUsers:
     def __init__(self, private_token: str | None = None, user_api_url: str = GITLAB_USER_API_DEFAULT) -> None:
         self.private_token = private_token
         self.user_api_url = user_api_url
+        self.lookup_failures: dict[str, set[str]] = {}
 
     def get_pubkeys(self, user_id: int, key_type: str = "ssh") -> list[str]:
         """Fetch the public keys for a given GitLab user ID."""
+        api_suffix = f"{user_id}/{'gpg_' if key_type == 'gpg' else ''}keys"
+        request = f"users/{api_suffix}"
         try:
-            res = self._api_request(f"{user_id}/{'gpg_' if key_type == 'gpg' else ''}keys")
-            return [entry.get("key") for entry in res.json() if entry.get("key")]
-        except requests.exceptions.RequestException:
-            logger.exception("An error occurred")
+            res = self._api_request(api_suffix)
+        except requests.exceptions.RequestException as exc:
+            self._record_failure(request, exc)
             return []
+        return [key for entry in self._json_list(res, request) if (key := entry.get("key"))]
 
     def get_user_ids(self, email: str) -> set[int]:
         """Return a set of user IDs matching a given email or at least parts of the name.
@@ -102,19 +108,16 @@ class GitLabUsers:
         """Resolve user IDs of an email address through exact username lookups.
 
         Without a token the default instance gitlab.suse.de refuses the search filter with
-        403 but answers the username filter, so only the address itself is tried, as
-        `jane.q.doe@suse.com` -> `jane.q.doe` then `janeqdoe`; the first exact match wins.
+        403 but answers the exact username filter, so only usernames derived from the address are
+        tried, as `jane.q.doe@suse.com` -> `jane.q.doe` then `janeqdoe`; the first query that
+        returns an account ends the search. The binding trusts the username alone: `public_email`
+        is not compared, so a retired address is satisfied by whichever account now holds its
+        username.
         """
         local_part = email.split("@", maxsplit=1)[0]
         usernames = (local_part, re.sub(r"[._+-]", "", local_part))
         for username in filter(None, dict.fromkeys(usernames)):
-            try:
-                res = self._api_request(f"?username={quote(username, safe='')}")
-            except requests.exceptions.RequestException:
-                logger.exception("Failed looking up GitLab username=%s", username)
-                continue
-            if user_ids := self._ids_from_response(res):
-                logger.debug("user IDs by username %s: %s", username, user_ids)
+            if user_ids := self._user_ids_by_query("username", username):
                 return user_ids
         return set()
 
@@ -122,20 +125,46 @@ class GitLabUsers:
         """Search GitLab users by name, username, or public email and return a set of user IDs."""
         if not term:
             return set()
-        try:
-            res = self._api_request(f"?search={quote(term, safe='')}")
-            return self._ids_from_response(res)
-        except requests.exceptions.RequestException:
-            logger.exception("Failed searching GitLab users for term=%s", term)
-            return set()
+        return self._user_ids_by_query("search", term)
 
-    def _ids_from_response(self, res: requests.Response) -> set[int]:
-        """Return the non-empty user IDs of a users API response."""
-        users = res.json()
-        if not isinstance(users, list):
-            logger.error("Unexpected GitLab users API response: %s", users)
+    def _user_ids_by_query(self, filter_name: str, value: str) -> set[int]:
+        """Return the user IDs of one users API query and record a failure instead of hiding it."""
+        query = f"?{filter_name}={quote(value, safe='')}"
+        try:
+            res = self._api_request(query)
+        except requests.exceptions.RequestException as exc:
+            self._record_failure(query, exc)
             return set()
-        return {entry.get("id") for entry in users if entry.get("id")}
+        user_ids = {user_id for entry in self._json_list(res, query) if (user_id := entry.get("id"))}
+        logger.debug("user IDs by %s: %s", query, user_ids)
+        return user_ids
+
+    def _record_failure(self, request: str, exc: Exception) -> None:
+        """Log and record the cause of a failed API query with the requests that hit it."""
+        response = getattr(exc, "response", None)
+        raw = f"HTTP {response.status_code} {response.text}" if response is not None else str(exc)
+        detail = " ".join(raw.split())[:200]
+        cause = detail or type(exc).__name__
+        logger.error("GitLab API query %s failed: %s", request, cause)
+        self.lookup_failures.setdefault(cause, set()).add(request)
+
+    def lookup_failure_summary(self) -> str:
+        """Return the recorded API failures as one line, empty when none were recorded."""
+        return "; ".join(
+            f"{cause} for {', '.join(sorted(requests))}" for cause, requests in sorted(self.lookup_failures.items())
+        )
+
+    def _json_list(self, res: requests.Response, request: str) -> list[dict[str, Any]]:
+        """Return the parsed JSON list of objects of an API response, recording an unexpected body."""
+        try:
+            body = res.json()
+        except ValueError as exc:
+            self._record_failure(request, exc)
+            return []
+        if not isinstance(body, list) or not all(isinstance(entry, dict) for entry in body):
+            self._record_failure(request, ValueError(f"unexpected body: {body!r}"))
+            return []
+        return body
 
     def _api_request(self, url_suffix: str, timeout: int = 10) -> requests.Response:
         headers = {"PRIVATE-TOKEN": self.private_token} if self.private_token else None
@@ -334,7 +363,7 @@ class Main:
             self.git_repo.clear_allowed_signers_file()
         private_token = os.environ.get("PRIVATE_TOKEN")
         if not self.args.no_key_sync and not private_token:
-            logger.warning("PRIVATE_TOKEN is not set, querying the GitLab API without authentication")
+            logger.info("PRIVATE_TOKEN is not set, resolving committer addresses through exact usernames only")
         self.gitlab_users = GitLabUsers(private_token=private_token)
         self.gpg = GPG()
 
@@ -396,12 +425,19 @@ class Main:
         self._fatal_nothing_found(fetched_depth)
 
     def _fatal_nothing_found(self, fetched_depth: int) -> NoReturn:
-        if not self.args.no_key_sync and not self.processed_user_ids:
+        if self.args.no_key_sync:
+            fatal_error(f"Cannot find a signed commit in last {fetched_depth} commits")
+        addresses = ", ".join(sorted(self.processed_email_addrs)) or "none found"
+        no_signature = (
+            f"Cannot find a signed commit in last {fetched_depth} commits for the committer addresses: {addresses}"
+        )
+        if failures := self.gitlab_users.lookup_failure_summary():
+            fatal_error(f"{no_signature}; the GitLab API queries failed: {failures}")
+        if not self.processed_user_ids:
             fatal_error(
-                f"No GitLab user matched the committer addresses in the last {fetched_depth} commits: "
-                f"{', '.join(sorted(self.processed_email_addrs)) or 'none found'}"
+                f"No GitLab user matched the committer addresses in the last {fetched_depth} commits: {addresses}"
             )
-        fatal_error(f"Cannot find a signed commit in last {fetched_depth} commits")
+        fatal_error(no_signature)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
-from requests.exceptions import RequestException
+from requests.exceptions import HTTPError, JSONDecodeError, RequestException
 
 import checkout_last_signed_commit
 
@@ -34,6 +34,7 @@ def mock_main_deps(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[MagicMock,
         patch("checkout_last_signed_commit.GitLabUsers") as mock_users_cls,
         patch("checkout_last_signed_commit.GPG") as mock_gpg_cls,
     ):
+        mock_users_cls.return_value.lookup_failure_summary.return_value = ""
         yield mock_repo_cls.return_value, mock_users_cls.return_value, mock_gpg_cls.return_value
 
 
@@ -98,10 +99,22 @@ def test_gitlab_users_api_request(
             100,
             "ssh",
             [{"key": "ssh-ed25519 AAA"}, {"key": None}, {"key": ""}, {"key": "ssh-rsa BBB"}],
-            ["ssh-ed25519 AAA", "ssh-rsa BBB"],
+            (["ssh-ed25519 AAA", "ssh-rsa BBB"], ""),
         ),
-        (200, "gpg", [{"key": "gpg-key-content"}], ["gpg-key-content"]),
-        (300, "ssh", RequestException("Network error"), []),
+        (200, "gpg", [{"key": "gpg-key-content"}], (["gpg-key-content"], "")),
+        (300, "ssh", RequestException("Network error"), ([], "Network error for users/300/keys")),
+        (
+            400,
+            "ssh",
+            {"message": "401 Unauthorized"},
+            ([], "unexpected body: {'message': '401 Unauthorized'} for users/400/keys"),
+        ),
+        (
+            500,
+            "ssh",
+            [{"key": "ssh-ed25519 AAA"}, "junk"],
+            ([], "unexpected body: [{'key': 'ssh-ed25519 AAA'}, 'junk'] for users/500/keys"),
+        ),
     ],
 )
 @patch("checkout_last_signed_commit.GitLabUsers._api_request")
@@ -109,16 +122,19 @@ def test_gitlab_users_get_pubkeys(
     mock_api: MagicMock,
     user_id: int,
     key_type: str,
-    response: list[dict[str, str | None]] | Exception,
-    expected: list[str],
+    response: list[dict[str, str | None]] | dict[str, str] | Exception,
+    expected: tuple[list[str], str],
 ) -> None:
     if isinstance(response, Exception):
         mock_api.side_effect = response
     else:
         mock_api.return_value.json.return_value = response
-    assert checkout_last_signed_commit.GitLabUsers().get_pubkeys(user_id, key_type=key_type) == expected
+    users = checkout_last_signed_commit.GitLabUsers()
+    keys, expected_failure = expected
+    assert users.get_pubkeys(user_id, key_type=key_type) == keys
     suffix = f"{user_id}/gpg_keys" if key_type == "gpg" else f"{user_id}/keys"
     mock_api.assert_called_with(suffix)
+    assert users.lookup_failure_summary() == expected_failure
 
 
 @pytest.mark.parametrize(
@@ -142,10 +158,13 @@ def test_gitlab_users_search_user_ids(
     assert checkout_last_signed_commit.GitLabUsers()._search_user_ids("term") == expected  # ruff: ignore[private-member-access]
 
 
+@pytest.mark.parametrize("body", [{"message": "403 Forbidden"}, [{"id": 1}, "junk"]])
 @patch("checkout_last_signed_commit.GitLabUsers._api_request")
-def test_gitlab_users_ids_from_response_rejects_unexpected_body(mock_api: MagicMock) -> None:
-    mock_api.return_value.json.return_value = {"message": "403 Forbidden"}
-    assert checkout_last_signed_commit.GitLabUsers()._search_user_ids("term") == set()  # ruff: ignore[private-member-access]
+def test_gitlab_users_ids_from_response_rejects_unexpected_body(mock_api: MagicMock, body: object) -> None:
+    mock_api.return_value.json.return_value = body
+    users = checkout_last_signed_commit.GitLabUsers()
+    assert users._search_user_ids("term") == set()  # ruff: ignore[private-member-access]
+    assert users.lookup_failure_summary() == f"unexpected body: {body!r} for ?search=term"
 
 
 @patch("checkout_last_signed_commit.GitLabUsers._api_request")
@@ -216,7 +235,50 @@ def test_gitlab_users_get_user_ids_without_token_continues_after_request_failure
     response = MagicMock()
     response.json.return_value = [{"id": 7}]
     mock_api.side_effect = [RequestException("Timeout"), response]
-    assert checkout_last_signed_commit.GitLabUsers().get_user_ids("john.doe@suse.com") == {7}
+    users = checkout_last_signed_commit.GitLabUsers()
+    assert users.get_user_ids("john.doe@suse.com") == {7}
+    assert users.lookup_failure_summary() == "Timeout for ?username=john.doe"
+
+
+@patch("checkout_last_signed_commit.GitLabUsers._api_request")
+def test_gitlab_users_records_a_rejected_lookup_with_its_status_and_body(mock_api: MagicMock) -> None:
+    response = MagicMock(status_code=429, text='{"error":"Retry later"}')
+    mock_api.side_effect = HTTPError("429 Client Error: Too Many Requests", response=response)
+    users = checkout_last_signed_commit.GitLabUsers("token")
+    assert users.get_user_ids("alice@suse.com") == set()
+    assert users.get_user_ids("alice@suse.com") == set()
+    assert users.lookup_failure_summary() == (
+        'HTTP 429 {"error":"Retry later"} for ?search=alice, ?search=alice%40suse.com, ?search=lice'
+    )
+
+
+@patch("checkout_last_signed_commit.GitLabUsers._api_request")
+def test_gitlab_users_summary_keeps_an_upstream_body_on_one_line(mock_api: MagicMock) -> None:
+    response = MagicMock(status_code=502, text="<html>\n<body>502</body>\n</html>")
+    mock_api.side_effect = HTTPError("502 Server Error", response=response)
+    users = checkout_last_signed_commit.GitLabUsers("token")
+    assert users.get_user_ids("alice@suse.com") == set()
+    summary = users.lookup_failure_summary()
+    assert "\n" not in summary
+    assert summary.startswith("HTTP 502 <html> <body>502</body> </html> for ?search=")
+
+
+@patch("checkout_last_signed_commit.GitLabUsers._api_request")
+def test_gitlab_users_records_a_failure_without_a_message(mock_api: MagicMock) -> None:
+    mock_api.side_effect = RequestException()
+    users = checkout_last_signed_commit.GitLabUsers()
+    assert users.get_user_ids("alice@suse.com") == set()
+    assert users.lookup_failure_summary() == "RequestException for ?username=alice"
+
+
+@patch("checkout_last_signed_commit.GitLabUsers._api_request")
+def test_gitlab_users_records_a_non_json_response(mock_api: MagicMock) -> None:
+    response = MagicMock()
+    response.json.side_effect = JSONDecodeError("Expecting value", "", 0)
+    mock_api.return_value = response
+    users = checkout_last_signed_commit.GitLabUsers()
+    assert users.get_user_ids("alice@suse.com") == set()
+    assert users.lookup_failure_summary() == "Expecting value: line 1 column 1 (char 0) for ?username=alice"
 
 
 @pytest.mark.parametrize("status_code", [401, 403])
@@ -438,25 +500,28 @@ def test_parse_args_invalid() -> None:
         checkout_last_signed_commit.parse_args(["-t", "target_dir", "-k", "invalid_type"])
 
 
-@pytest.mark.parametrize(("argv", "expected_warning"), [(["-t", "dir"], True), (["-t", "dir", "-n"], False)])
-def test_main_warns_only_when_key_sync_lacks_a_token(
+@pytest.mark.parametrize(("argv", "expected_log"), [(["-t", "dir"], True), (["-t", "dir", "-n"], False)])
+def test_main_logs_anonymous_lookup_only_when_key_sync_lacks_a_token(
     mock_main_deps: tuple[MagicMock, MagicMock, MagicMock],
     monkeypatch: pytest.MonkeyPatch,
     argv: list[str],
     *,
-    expected_warning: bool,
+    expected_log: bool,
 ) -> None:
     monkeypatch.delenv("PRIVATE_TOKEN", raising=False)
     mock_repo, _, _ = mock_main_deps
     mock_repo.fetch.return_value = False
     mock_repo.repo.head.is_valid.return_value = True
 
-    with patch("checkout_last_signed_commit.logger.warning") as mock_warning:
+    with patch("checkout_last_signed_commit.logger.info") as mock_info:
         checkout_last_signed_commit.Main(argv).run()
 
-    assert mock_warning.called is expected_warning
-    if expected_warning:
-        mock_warning.assert_called_once_with("PRIVATE_TOKEN is not set, querying the GitLab API without authentication")
+    anonymous_lookup_logs = [
+        c
+        for c in mock_info.call_args_list
+        if c.args[0] == "PRIVATE_TOKEN is not set, resolving committer addresses through exact usernames only"
+    ]
+    assert bool(anonymous_lookup_logs) is expected_log
 
 
 def test_main_verbose_sets_debug_level(mock_main_deps: tuple[MagicMock, MagicMock, MagicMock]) -> None:
@@ -518,6 +583,18 @@ def test_main_fetch_or_import_failures(
     mock_repo.checkout_latest_signed_commit.assert_not_called()
 
 
+def test_main_depth_limit_message_without_key_sync_names_no_addresses(
+    mock_main_deps: tuple[MagicMock, MagicMock, MagicMock],
+) -> None:
+    mock_repo, _, _ = mock_main_deps
+    mock_repo.fetch.side_effect = [True, False]
+    mock_repo.checkout_latest_signed_commit.return_value = None
+
+    with patch("checkout_last_signed_commit.logger.error") as mock_error, pytest.raises(SystemExit):
+        checkout_last_signed_commit.Main(["-t", "dir", "-n"]).run()
+    mock_error.assert_called_once_with("Cannot find a signed commit in last 2 commits")
+
+
 def test_main_fails_visibly_when_no_user_matches_a_committer(
     mock_main_deps: tuple[MagicMock, MagicMock, MagicMock],
 ) -> None:
@@ -530,6 +607,41 @@ def test_main_fails_visibly_when_no_user_matches_a_committer(
         checkout_last_signed_commit.Main(["-t", "dir", "-k", "ssh"]).run()
     mock_error.assert_called_once_with(
         "No GitLab user matched the committer addresses in the last 2 commits: noreply@github.com"
+    )
+
+
+def test_main_reports_a_failed_lookup_instead_of_a_missing_account(
+    mock_main_deps: tuple[MagicMock, MagicMock, MagicMock],
+) -> None:
+    mock_repo, mock_users, _ = mock_main_deps
+    mock_repo.fetch.side_effect = [True, False]
+    mock_repo.get_committer_email_addrs.return_value = {"alice@suse.com"}
+    mock_users.get_user_ids.return_value = set()
+    mock_users.lookup_failure_summary.return_value = 'HTTP 429 {"error":"Retry later"} for ?search=alice'
+
+    with patch("checkout_last_signed_commit.logger.error") as mock_error, pytest.raises(SystemExit):
+        checkout_last_signed_commit.Main(["-t", "dir", "-k", "ssh"]).run()
+    mock_error.assert_called_once_with(
+        "Cannot find a signed commit in last 2 commits for the committer addresses: alice@suse.com; "
+        'the GitLab API queries failed: HTTP 429 {"error":"Retry later"} for ?search=alice'
+    )
+
+
+def test_main_reports_a_failed_lookup_when_another_address_resolved(
+    mock_main_deps: tuple[MagicMock, MagicMock, MagicMock],
+) -> None:
+    mock_repo, mock_users, _ = mock_main_deps
+    mock_repo.fetch.side_effect = [True, False]
+    mock_repo.get_committer_email_addrs.return_value = {"alice@suse.com", "bob@suse.com"}
+    mock_users.get_user_ids.side_effect = [{1}, set()]
+    mock_users.get_pubkeys.return_value = []
+    mock_users.lookup_failure_summary.return_value = "HTTP 429 for ?search=bob"
+
+    with patch("checkout_last_signed_commit.logger.error") as mock_error, pytest.raises(SystemExit):
+        checkout_last_signed_commit.Main(["-t", "dir", "-k", "ssh"]).run()
+    mock_error.assert_called_once_with(
+        "Cannot find a signed commit in last 2 commits for the committer addresses: alice@suse.com, "
+        "bob@suse.com; the GitLab API queries failed: HTTP 429 for ?search=bob"
     )
 
 
