@@ -53,11 +53,11 @@ Options:
   lookup or key fetch, with or without a token, is reported when no signed commit is found, with the
   HTTP status and body when the instance answered and its error message otherwise. `-n` skips the
   lookup entirely.
-* `-k/--key-types {ssh,gpg}`: signature types to accept, repeatable. Defaults to `ssh`.
+* `-k/--key-types {ssh,gpg}`: signature types to accept, repeatable. Defaults to `ssh` and `gpg`.
 * `-n/--no-key-sync`: skip syncing keys from GitLab, implies `-p`, conflicts with `-c`.
 
 ```
-PRIVATE_TOKEN=<token> ./checkout-latest-signed-commit -t /path/to/checkout -u https://github.com/openSUSE/git-sha-verify.git -k ssh gpg
+PRIVATE_TOKEN=<token> ./checkout-latest-signed-commit -t /path/to/checkout -u https://github.com/openSUSE/git-sha-verify.git
 ```
 
 ### Filtered mirror
